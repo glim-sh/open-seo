@@ -20,52 +20,17 @@ const completion = () =>
     ],
   });
 
-async function requestedBody(trace: () => Promise<Response>) {
-  // Each region case needs a fresh copy of the isolate's cached egress country.
-  vi.resetModules();
-  const fetchMock = vi
-    .spyOn(globalThis, "fetch")
-    .mockImplementationOnce(trace)
-    .mockResolvedValueOnce(completion());
-  const router = await import("./openrouter");
-  await generateText({
-    model: router.buildSamChatModel({ OPENROUTER_API_KEY: "key" }, "max"),
-    prompt: "hi",
-  });
-  return requestBody(fetchMock, 1);
-}
-
-it("sends OpenAI calls to MiniMax M3 from a country where OpenAI is blocked", async () => {
-  vi.stubEnv("OPENROUTER_SAM_REASONING_EFFORT", "high");
-  vi.stubEnv("OPENROUTER_CACHE_CONTROL", "ephemeral-1h");
-  expect(
-    await requestedBody(async () => new Response("colo=HKG\nloc=HK\n")),
-  ).toMatchObject({
-    model: "minimax/minimax-m3",
-    reasoning: { effort: "medium" },
-    cache_control: { type: "ephemeral", ttl: "1h" },
-  });
-});
-
-it("sends requests to a custom base URL without the region lookup", async () => {
-  const fetchMock = vi
-    .spyOn(globalThis, "fetch")
-    .mockResolvedValueOnce(completion());
+it("sends requests to a custom base URL", async () => {
+  const fetchMock = captureCompletion();
   await generateText({
     model: buildSamChatModel(stubAccess, "max"),
     prompt: "hi",
   });
-  expect(fetchMock).toHaveBeenCalledOnce();
   expect(fetchMock).toHaveBeenCalledWith(
     "https://llm.example.com/v1/chat/completions",
     expect.anything(),
   );
-});
-
-it("stays on OpenAI when the country lookup fails", async () => {
-  const body = await requestedBody(async () => {
-    throw new Error("offline");
-  });
+  const body = requestBody(fetchMock);
   expect(body).toMatchObject({
     model: "openai/gpt-5.6-luna",
     reasoning: { effort: "max" },
@@ -156,20 +121,21 @@ it.each(["0", "-1", "1.5", "500oops", "9007199254740992"])(
 );
 
 it.each([
-  ["", "low"],
-  ["provider-specific", "provider-specific"],
-])(
-  "uses research effort %j independently of SAM",
-  async (setting, expected) => {
+  ["", "low", "low"],
+  ["", "high", "high"],
+  ["provider-specific", "high", "provider-specific"],
+] as const)(
+  "uses research effort %j (call default %s) independently of SAM",
+  async (setting, defaultEffort, expected) => {
     vi.stubEnv("OPENROUTER_RESEARCH_REASONING_EFFORT", setting);
     vi.stubEnv("OPENROUTER_SAM_REASONING_EFFORT", "high");
     vi.stubEnv("OPENROUTER_CACHE_CONTROL", "ephemeral");
     const mock = captureCompletion();
     await generateText({
-      model: await buildResearchModel({
-        apiKey: "test",
-        baseURL: stubAccess.OPENROUTER_BASE_URL,
-      }),
+      model: await buildResearchModel(
+        { apiKey: "test", baseURL: stubAccess.OPENROUTER_BASE_URL },
+        defaultEffort,
+      ),
       prompt: "hi",
     });
     expect(requestBody(mock)).toMatchObject({

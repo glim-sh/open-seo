@@ -2,9 +2,7 @@ import { ConfigurationError, createGatewayFetch } from "@every-app/sdk/server";
 import {
   createOpenRouter,
   type LanguageModelV3,
-  type OpenRouterProvider,
 } from "@openrouter/ai-sdk-provider";
-import { wrapLanguageModel } from "ai";
 import { isEveryAppAuthMode } from "@/lib/auth-mode";
 import { gatewayCallFor } from "@/server/lib/gateway-attribution";
 import {
@@ -107,12 +105,16 @@ function parseMaxOutputTokens(
   return tokens;
 }
 
-export async function buildResearchModel(access: OpenRouterAccess) {
+/** OPENROUTER_RESEARCH_REASONING_EFFORT, when set, overrides every call's default. */
+export async function buildResearchModel(
+  access: OpenRouterAccess,
+  defaultEffort: "high" | "low" = "low",
+) {
   return buildChatAgentModel(
     access,
     await getOptionalEnvValue("OPENROUTER_MODEL"),
     (await getOptionalEnvValue("OPENROUTER_RESEARCH_REASONING_EFFORT")) ??
-      "low",
+      defaultEffort,
     await getOptionalEnvValue("OPENROUTER_CACHE_CONTROL"),
   );
 }
@@ -131,41 +133,6 @@ export async function requireOpenRouterAccess(): Promise<OpenRouterAccess> {
 // OpenRouter model slug used for the SAM in-app chat agent. Override with
 // OPENROUTER_MODEL to swap models without a code change.
 const DEFAULT_CHAT_AGENT_MODEL = "openai/gpt-5.6-luna";
-
-// Previous default; kept reachable via OPENROUTER_MODEL for rollback, and the
-// fallback where OpenAI is blocked. Its routing needs the ZDR/provider tuning
-// below.
-const MINIMAX_M3 = "minimax/minimax-m3";
-
-// OpenRouter rejects OpenAI models for requests from these countries ("This
-// model is not available in your region"). Workflows and Durable Objects run
-// near the user, outside prod's US placement.
-const OPENAI_BLOCKED_COUNTRIES = [
-  "CN",
-  "HK",
-  "MO",
-  "RU",
-  "BY",
-  "IR",
-  "KP",
-  "SY",
-  "CU",
-];
-
-// The country this isolate's requests leave from. An isolate stays in one
-// location, so one lookup serves its lifetime. Caches the value, not the
-// promise: Workers can't share a pending fetch across requests. Fails open: a
-// slow or failed lookup leaves the country unknown, and calls stay on OpenAI.
-let egressCountry: string | undefined;
-async function openAiBlockedHere(): Promise<boolean> {
-  egressCountry ??= await fetch("https://www.cloudflare.com/cdn-cgi/trace", {
-    signal: AbortSignal.timeout(2000),
-  })
-    .then((response) => response.text())
-    .then((trace) => /^loc=(\w+)$/m.exec(trace)?.[1] ?? "")
-    .catch(() => "");
-  return OPENAI_BLOCKED_COUNTRIES.includes(egressCountry);
-}
 
 /**
  * Returns the AI SDK LanguageModel for the chat agent. `usage: { include: true }`
@@ -197,28 +164,10 @@ function buildChatAgentModel(
           baseURL: GATEWAY_BASE_URL,
           fetch: access.gatewayFetch,
         });
-  const cache = cacheDirective(cacheControl);
-  const primary = openRouterModel(openrouter, model, reasoningEffort, cache);
-  // The MiniMax fallback is an OpenRouter slug; another provider may not have it.
-  if (!model.startsWith("openai/") || ("apiKey" in access && access.baseURL)) {
-    return primary;
-  }
-  // Where OpenRouter would reject OpenAI, pick MiniMax M3 before the request.
-  // The country lookup is async and getModel() is sync, so it runs per call.
-  const fallback = openRouterModel(
-    openrouter,
-    MINIMAX_M3,
-    reasoningEffort,
-    cache,
-  );
-  const pick = async () => ((await openAiBlockedHere()) ? fallback : primary);
-  return wrapLanguageModel({
-    model: primary,
-    middleware: {
-      specificationVersion: "v3",
-      wrapGenerate: async ({ params }) => (await pick()).doGenerate(params),
-      wrapStream: async ({ params }) => (await pick()).doStream(params),
-    },
+  return openrouter(model, {
+    usage: { include: true },
+    cache_control: cacheDirective(cacheControl),
+    extraBody: { reasoning: { effort: reasoningEffort } },
   });
 }
 
@@ -228,37 +177,4 @@ function cacheDirective(value: string | undefined) {
   if (value === "ephemeral-1h")
     return { type: "ephemeral", ttl: "1h" } as const;
   throw new Error("OPENROUTER_CACHE_CONTROL must be ephemeral or ephemeral-1h");
-}
-
-function openRouterModel(
-  openrouter: OpenRouterProvider,
-  model: string,
-  reasoningEffort: string,
-  cache: ReturnType<typeof cacheDirective>,
-): LanguageModelV3 {
-  const settings = { usage: { include: true }, cache_control: cache };
-  // MiniMax M3 (env override or OpenAI fallback): `provider.order` prefers
-  // Together, then Atlas Cloud (fp8); `zdr: true` restricts routing to Zero-Data-
-  // Retention endpoints, which excludes MiniMax first-party — the account's
-  // "Non-frontier requires ZDR" data policy enforces the same, this flag is
-  // belt-and-braces. Fallbacks stay on within the ZDR set because pinning
-  // providers caused a prod outage (Jul 2026: Together upstream-rate-limited
-  // m3 and every chat turn 429'd). The explicit reasoning channel keeps m3's
-  // `<think>` trace out of the visible answer text.
-  if (model === MINIMAX_M3) {
-    return openrouter(model, {
-      ...settings,
-      reasoning: { effort: reasoningEffort === "low" ? "low" : "medium" },
-      provider: {
-        order: ["together", "atlas-cloud/fp8"],
-        zdr: true,
-        allow_fallbacks: true,
-      },
-    });
-  }
-
-  return openrouter(model, {
-    ...settings,
-    extraBody: { reasoning: { effort: reasoningEffort } },
-  });
 }
